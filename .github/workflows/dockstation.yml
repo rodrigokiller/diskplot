@@ -1,0 +1,208 @@
+# DockStation: deploy de um site de páginas (HTML pronto, sem montagem).
+#
+# Vem de um modelo do repositório dockstation
+# (infra/modelos/github/deploy-paginas.yml).
+#
+# O caminho: push na branch principal
+#   -> este workflow avisa a DockStation, em https://dockstation.app/api/deploys,
+#      com o token do projeto. O aviso é pequeno: o repositório e o commit.
+#   -> a DockStation pergunta ao GitHub qual é o último commit da branch
+#      principal, busca os arquivos desse commit direto do GitHub, na máquina
+#      do site, e troca a versão. Nenhum arquivo do site passa por aqui.
+#   -> este workflow acompanha até o fim e mostra cada passo.
+#
+# O aviso só dispara: o que vai ao ar é sempre o último commit da branch
+# principal. Reexecutar uma execução antiga não põe no ar uma versão velha
+# (para voltar de versão, use o botão da DockStation).
+#
+# O que não vai para o site: todo arquivo ou pasta com o nome começando por
+# ponto (.gitignore, .github, .htaccess), menos a pasta .well-known da raiz,
+# e o que o cadastro do projeto na DockStation diz para deixar de fora.
+#
+# O que o repositório precisa (Settings > Secrets and variables > Actions):
+#   variável: DOCKSTATION_DEPLOY_URL = https://dockstation.app/api/deploys
+#   segredo:  DOCKSTATION_DEPLOY_TOKEN (o token de deploy do projeto, do
+#             comando "dockstation token criar <projeto> producao"). Pode ficar
+#             no ambiente "producao" (Settings > Environments) ou no repositório.
+# Detalhes em infra/modelos/README.md ("Site de páginas") e contrato-deploy.md.
+#
+# Este workflow não usa ação de fora nem baixa o código: só o curl e o jq que
+# já vêm no executor do GitHub. Em repositório público, não gasta minutos.
+
+name: dockstation
+
+on:
+  push:
+    branches: [main]
+    # Só quando o site muda: um push que mexe só no programa não vira versão nova.
+    paths: ['site/**', '.github/workflows/dockstation.yml']
+  workflow_dispatch:
+
+# Nada de permissão: este workflow não lê o código nem escreve nada no GitHub.
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publicar:
+    name: publicar na DockStation
+    # Só a branch principal publica. Pelo botão manual em outra branch, nada
+    # acontece (a DockStation publicaria a principal do mesmo jeito).
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    # O tempo máximo cobre a espera mais longa do script, para quem desiste
+    # ser o script, com uma mensagem clara: até 62 minutos na fila (o maior
+    # prazo que a DockStation aceita, mais 2 de folga; no padrão, 30 + 2),
+    # até 50 rodando e uns 8 para o aviso e as repetições dele.
+    timeout-minutes: 120
+    environment: producao
+    permissions: {}
+    # Um deploy por vez por projeto, nunca cancelado no meio. Se chegarem
+    # vários pushes enquanto um roda, só o mais novo espera a vez.
+    concurrency:
+      group: dockstation-publicar-${{ github.repository }}-producao
+      cancel-in-progress: false
+    steps:
+      - name: avisar a DockStation e acompanhar
+        env:
+          URL: ${{ vars.DOCKSTATION_DEPLOY_URL }}
+          TOKEN: ${{ secrets.DOCKSTATION_DEPLOY_TOKEN }}
+          AMBIENTE: producao
+          # Quanto esperar, alinhado com o worker da DockStation:
+          # - na fila, até a hora que ela manda em "fila_ate", mais a folga.
+          #   Nessa hora o worker cancela o deploy que ainda não começou (30
+          #   minutos por padrão), e este passo fica vermelho com a mensagem
+          #   dele. Sem "fila_ate", espera ESPERA_FILA_MAXIMA_S desde o aviso;
+          #   e nunca mais que ESPERA_FILA_TETO_S.
+          # - depois de começar, até 50 minutos: o worker interrompe qualquer
+          #   deploy que passe de 45. Um site de páginas leva segundos (o maior
+          #   daqui, com 110 MB, uns 15).
+          ESPERA_FILA_MAXIMA_S: '1800'
+          FOLGA_FILA_S: '120'
+          ESPERA_FILA_TETO_S: '3720'
+          ESPERA_MAXIMA_S: '3000'
+        run: |
+          set -euo pipefail
+          erro() { echo "::error::$1"; resumo "falhou" "$1"; exit 1; }
+          resumo() {
+            {
+              echo "### DockStation: $1"
+              echo "- commit do aviso: \`$GITHUB_SHA\`"
+              echo "- ambiente: $AMBIENTE"
+              [ -z "${2:-}" ] || echo "- $2"
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          # A última mensagem da DockStation, em uma linha só (sem CR nem LF) e curta.
+          ultima_mensagem() {
+            jq -r '(.mensagens // []) | last | (.texto // "") | tostring' "$resposta" 2>/dev/null \
+              | tr '\r\n' '  ' | head -c 300 || true
+          }
+
+          [ -n "$URL" ] || erro "falta a variável DOCKSTATION_DEPLOY_URL"
+          [ -n "$TOKEN" ] || erro "falta o segredo DOCKSTATION_DEPLOY_TOKEN"
+          case "$URL" in https://*) ;; *) erro "DOCKSTATION_DEPLOY_URL precisa começar com https://" ;; esac
+          origem="$(printf '%s' "$URL" | sed -E 's#^(https://[^/]+).*#\1#')"
+
+          # O token vai em um arquivo só deste passo, nunca na linha de comando.
+          cabecalho="$(mktemp)"; resposta="$(mktemp)"
+          trap 'rm -f "$cabecalho" "$resposta"' EXIT
+          chmod 600 "$cabecalho"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$cabecalho"
+
+          corpo="$(jq -n \
+            --arg repositorio "$GITHUB_REPOSITORY" --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" \
+            --arg tipo paginas --arg ambiente "$AMBIENTE" --arg autor "$GITHUB_ACTOR" \
+            --arg id "$GITHUB_RUN_ID" --argjson tentativa "$GITHUB_RUN_ATTEMPT" \
+            --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{repositorio: $repositorio, ref: $ref, sha: $sha, tipo: $tipo, ambiente: $ambiente,
+              execucao: {id: $id, tentativa: $tentativa, url: $url}, autor: $autor}')"
+
+          echo "avisando a DockStation do commit ${GITHUB_SHA:0:7} ($AMBIENTE)"
+          codigo="$(curl -sS -o "$resposta" -w '%{http_code}' --max-time 30 \
+            --retry 4 --retry-delay 5 --retry-connrefused \
+            -H @"$cabecalho" -H 'Content-Type: application/json' \
+            -H "Idempotency-Key: $GITHUB_REPOSITORY/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" \
+            --data-binary "$corpo" "$URL")" || codigo=000
+          mensagem="$(jq -r '.mensagem // empty' "$resposta" 2>/dev/null | tr '\r\n' '  ' | head -c 300 || true)"
+          case "$codigo" in
+            200|202) ;;
+            000) erro "a DockStation não respondeu (o endereço da variável DOCKSTATION_DEPLOY_URL está certo? ela está no ar?)" ;;
+            401) erro "a DockStation recusou o token: ${mensagem:-token errado ou trocado} (confira o DOCKSTATION_DEPLOY_TOKEN deste ambiente)" ;;
+            403) erro "a DockStation recusou o pedido: ${mensagem:-o token não vale para este repositório ou ambiente}" ;;
+            409) erro "a DockStation recusou este deploy: ${mensagem:-conflito}" ;;
+            # 413: o Caddy da DockStation cortou um corpo grande demais (não devia acontecer: o pedido é pequeno).
+            413) erro "a DockStation recusou o pedido por ser grande demais" ;;
+            # 429: pedidos demais (deste token ou deste endereço), ou o endereço
+            # travado por token errado. As repetições do curl já esperaram.
+            429) erro "a DockStation pediu para esperar: ${mensagem:-pedidos demais}; tente de novo em alguns minutos" ;;
+            422) erro "a DockStation não aceitou o pedido: ${mensagem:-pedido inválido}" ;;
+            *) erro "resposta inesperada da DockStation: $codigo ${mensagem}" ;;
+          esac
+
+          id="$(jq -r '.id // empty' "$resposta" | tr -cd 'A-Za-z0-9_-')"
+          acompanhar="$(jq -r '.acompanhar // empty' "$resposta")"
+          [ -n "$id" ] && [ -n "$acompanhar" ] || erro "a DockStation respondeu sem o número do deploy"
+          case "$acompanhar" in /*) acompanhar="$origem$acompanhar" ;; esac
+          # O token só vai para a própria DockStation.
+          case "$acompanhar" in "$origem"/*) ;; *) erro "endereço de acompanhamento fora da DockStation; recusado" ;; esac
+          echo "deploy $id aceito; acompanhando"
+
+          inicio="$(date +%s)"; comecou=""; vistas=0; falhas=0
+          while :; do
+            sleep 5
+            if ! curl -fsS -o "$resposta" --max-time 15 -H @"$cabecalho" "$acompanhar"; then
+              falhas=$((falhas + 1))
+              [ "$falhas" -lt 12 ] || erro "perdi o contato com a DockStation; veja o deploy $id nela"
+              continue
+            fi
+            falhas=0
+            # O texto da DockStation é mostrado em uma linha só, com "  | " na
+            # frente, para nunca virar um comando do GitHub (o GitHub ignora os
+            # espaços do começo da linha ao procurar o "::" de um comando).
+            total="$(jq '(.mensagens // []) | length' "$resposta")"
+            if [ "$total" -gt "$vistas" ]; then
+              jq -r --argjson de "$vistas" '(.mensagens // [])[$de:][] | "  | " + ((.texto // "") | tostring | gsub("[\r\n]"; " "))' "$resposta"
+              vistas="$total"
+            fi
+            estado="$(jq -r '.estado // ""' "$resposta" | tr -cd 'a-z_')"
+            case "$estado" in
+              no_ar)
+                # O que foi ao ar é o último commit da branch principal, que a
+                # DockStation pergunta ao GitHub. Quase sempre é o deste aviso;
+                # se entrou outro push no meio do caminho, é o mais novo.
+                no_ar="$(jq -r '.commit // ""' "$resposta" | tr -cd '0-9a-f' | head -c 40)"
+                if [ -n "$no_ar" ] && [ "$no_ar" != "$GITHUB_SHA" ]; then
+                  echo "  | no ar: o commit ${no_ar:0:7}, que é o último da branch principal (este aviso era do ${GITHUB_SHA:0:7})"
+                fi
+                resumo "no ar" "deploy $id, commit \`${no_ar:-$GITHUB_SHA}\`"; echo "no ar"; exit 0 ;;
+              # Falhou ou foi cancelado (pelo prazo da fila, por exemplo): a
+              # última mensagem é o motivo, nas palavras do worker.
+              falhou) erro "o deploy $id não foi ao ar: $(ultima_mensagem) (detalhes na DockStation)" ;;
+              # Só em site: a versão nova foi ao ar, não respondeu na
+              # conferência, e o worker voltou sozinho para a anterior.
+              revertido) erro "a versão nova não respondeu e a DockStation voltou para a anterior (deploy $id)" ;;
+            esac
+            [ "$(jq -r '.terminado // false' "$resposta")" != true ] \
+              || erro "o deploy $id terminou como \"$estado\", sem ir ao ar; veja na DockStation"
+            agora="$(date +%s)"
+            if [ -z "$comecou" ] && [ "$estado" = na_fila ]; then
+              # O prazo da fila vem da DockStation (fila_ate, ISO em UTC); sem ele, o fixo.
+              ate="$(jq -r 'try (.fila_ate | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 | floor | tostring) catch ""' "$resposta" 2>/dev/null || true)"
+              case "$ate" in
+                ''|*[!0-9]*) prazo=$(( inicio + ESPERA_FILA_MAXIMA_S )); sem_prazo=1 ;;
+                *) prazo=$(( ate + FOLGA_FILA_S )); sem_prazo="" ;;
+              esac
+              [ "$prazo" -le $(( inicio + ESPERA_FILA_TETO_S )) ] || prazo=$(( inicio + ESPERA_FILA_TETO_S ))
+              if [ "$agora" -ge "$prazo" ]; then
+                [ -z "$sem_prazo" ] \
+                  || erro "o deploy $id ficou $ESPERA_FILA_MAXIMA_S segundos na fila sem começar; ele continua lá e ainda pode ir ao ar (veja na DockStation)"
+                erro "o deploy $id passou do prazo da fila e a DockStation ainda não o cancelou (o worker está de pé?); veja na DockStation"
+              fi
+            else
+              [ -n "$comecou" ] || comecou="$agora"
+              [ $(( agora - comecou )) -lt "$ESPERA_MAXIMA_S" ] \
+                || erro "o deploy $id passou de $ESPERA_MAXIMA_S segundos rodando sem terminar; veja na DockStation como ele acabou"
+            fi
+          done
