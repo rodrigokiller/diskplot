@@ -3,12 +3,13 @@ import type { IpcMainInvokeEvent } from "electron";
 import { copyFile, lstat, mkdir, readdir, readlink, rename, rm, stat, statfs, symlink } from "fs/promises";
 import { createReadStream, createWriteStream } from "fs";
 import { pipeline } from "stream/promises";
-import { existsSync, watch as watchFs } from "fs";
+import { existsSync, statSync, watch as watchFs } from "fs";
 import type { FSWatcher } from "fs";
 import { execFile } from "child_process";
 import { basename, dirname, extname, join, resolve, sep } from "path";
 import { Worker } from "worker_threads";
 import { autoUpdater } from "electron-updater";
+import { launchRoot } from "./cli";
 import { listSnapshots, readSnapshot, storeSnapshot } from "./snapshots";
 import type { Reduced } from "../shared/reduce";
 import type { DirResult } from "./dirworker";
@@ -253,7 +254,11 @@ ipcMain.handle("scan:start", (e, rootArg: string, liveDepth?: number) => {
   stopDup(s);
   stopWatch(s);
   const root = resolve(String(rootArg));
-  if (!existsSync(root)) return { ok: false, error: "ENOENT" };
+  try {
+    if (!statSync(root).isDirectory()) return { ok: false, error: "ENOTDIR" };
+  } catch {
+    return { ok: false, error: "ENOENT" };
+  }
 
   const worker = new Worker(join(__dirname, "scanworker.js"), {
     workerData: { root, snapshotDir: snapshotDir(), liveDepth: Number(liveDepth) || undefined },
@@ -600,13 +605,18 @@ ipcMain.handle("upd:install", () => autoUpdater.quitAndInstall());
 
 // App ---------------------------------------------------------------------
 
-if (!app.requestSingleInstanceLock()) {
+// Resolve relative paths in the launching process, before handing off to an existing instance.
+const root = launchRoot(process.argv, process.cwd(), process.defaultApp);
+if (!app.requestSingleInstanceLock(root ? { root } : {})) {
   app.quit();
 } else {
   // Starting the app again opens another window in the one running process.
-  app.on("second-instance", () => createWindow());
+  app.on("second-instance", (_event, _argv, _cwd, data) => {
+    const hasRoot = typeof data === "object" && data !== null && "root" in data && typeof data.root === "string";
+    createWindow(hasRoot ? String(data.root) : undefined);
+  });
   void app.whenReady().then(() => {
-    createWindow();
+    createWindow(root);
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
