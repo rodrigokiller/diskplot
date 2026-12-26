@@ -145,6 +145,7 @@ const en = {
   "scan.sofar": "Largest so far",
   "scan.failed": "The scan could not finish",
   "scan.missing": "That folder no longer exists.",
+  "scan.notFolder": "Select a folder instead of a file.",
   "scan.back": "Back to drives",
 
   "tab.tree": "Tree",
@@ -489,6 +490,7 @@ const pt: Record<Key, string> = {
   "scan.sofar": "Maiores até agora",
   "scan.failed": "O scan não conseguiu terminar",
   "scan.missing": "Essa pasta não existe mais.",
+  "scan.notFolder": "Selecione uma pasta em vez de um arquivo.",
   "scan.back": "Voltar para as unidades",
 
   "tab.tree": "Árvore",

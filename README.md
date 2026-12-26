@@ -64,6 +64,20 @@ Diskplot shows the space a file occupies on disk, which is what Windows calls "s
 
 Right click anything for Open, Show in Explorer, Copy, Cut, Paste, Properties and Send to Recycle Bin. Each window holds one scan; the Window menu opens more and arranges them side by side. The interface is in English and Brazilian Portuguese (View, Language).
 
+## Command line
+
+Pass a folder to start scanning it in a new window, even if Diskplot is already running.
+Relative paths are resolved from the terminal's working directory. Quote paths that contain spaces.
+
+```powershell
+Diskplot.exe .
+Diskplot.exe ..\Projects
+Diskplot.exe "C:\Program Files"
+Diskplot.exe D:\
+```
+
+Without a folder, Diskplot opens the usual start screen.
+
 ## Building from source
 
 You need Node.js 22 or newer on Windows.

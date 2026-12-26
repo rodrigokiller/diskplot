@@ -2135,7 +2135,7 @@ function ScanSheet(p: {
         {phase.is === "failed" ? (
           <div className="problem" role="alert">
             <h2>{t("scan.failed")}</h2>
-            <p>{phase.error === "missing" ? t("scan.missing") : phase.error}</p>
+            <p>{phase.error === "missing" ? t("scan.missing") : phase.error === "ENOTDIR" ? t("scan.notFolder") : phase.error}</p>
             <div style={{ display: "flex", gap: 8 }}>
               <button className="btn primary" onClick={p.onRetry}>
                 <Icon name="rescan" />
